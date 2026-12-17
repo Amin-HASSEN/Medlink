@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+target/
+node_modules/
+dist/
+playwright-report/
+test-results/
+.idea/
+*.iml
+*.pem
+*.key
+*.p12
+*.log

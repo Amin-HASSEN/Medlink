@@ -1,0 +1,49 @@
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+  error:
+    include-message: never
+    include-stacktrace: never
+spring:
+  application:
+    name: api-gateway
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  cloud:
+    gateway:
+      server:
+        webflux:
+          httpclient:
+            connect-timeout: 2000
+            response-timeout: 15s
+resilience4j:
+  timelimiter:
+    configs:
+      default:
+        timeoutDuration: 18s
+  circuitbreaker:
+    configs:
+      default:
+        slidingWindowSize: 20
+        minimumNumberOfCalls: 10
+        waitDurationInOpenState: 15s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+logging:
+  structured:
+    format:
+      console: logstash
+medilink:
+  jwt:
+    issuer: ${JWT_ISSUER:urn:medilink}
+    audience: ${JWT_AUDIENCE:medilink-api}
+    jwks-uri: ${JWT_JWKS_URI:http://localhost:8081/internal/jwks}

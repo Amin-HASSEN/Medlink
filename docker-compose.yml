@@ -1,0 +1,192 @@
+name: medilink
+
+x-service: &service
+  restart: unless-stopped
+  networks: [medilink]
+  healthcheck:
+    test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:$${SERVER_PORT}/actuator/health"]
+    interval: 10s
+    timeout: 5s
+    retries: 20
+    start_period: 30s
+x-authentication: &authentication
+  JWT_ISSUER: ${JWT_ISSUER:-urn:medilink}
+  JWT_AUDIENCE: ${JWT_AUDIENCE:-medilink-api}
+  JWT_JWKS_URI: http://auth-service:8081/internal/jwks
+x-rabbit: &rabbit
+  RABBIT_HOST: rabbitmq
+  RABBITMQ_USER: ${RABBITMQ_USER:-medilink}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Exécutez le script init-env}
+services:
+  mysql:
+    image: mysql:8.4
+    command: ["--skip-log-bin"]
+    restart: unless-stopped
+    networks: [medilink]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Exécutez le script init-env}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD:?Exécutez le script init-env}
+      APPOINTMENT_DB_PASSWORD: ${APPOINTMENT_DB_PASSWORD:?Exécutez le script init-env}
+      RECORD_DB_PASSWORD: ${RECORD_DB_PASSWORD:?Exécutez le script init-env}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?Exécutez le script init-env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./infrastructure/mysql/01-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    ports:
+      - "127.0.0.1:${MYSQL_HOST_PORT:-3306}:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysql --protocol=tcp -h 127.0.0.1 -u medilink_notifications -p\"$${NOTIFICATION_DB_PASSWORD}\" medilink_notifications_db -e 'SELECT 1' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    restart: unless-stopped
+    networks: [medilink]
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-medilink}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Exécutez le script init-env}
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+      - ./infrastructure/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-medilink.conf:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+  mail:
+    image: axllent/mailpit:v1.27
+    restart: unless-stopped
+    networks: [medilink]
+    ports: ["127.0.0.1:8025:8025"]
+  auth-service:
+    <<: *service
+    build: {context: ./backend, dockerfile: auth-service/Dockerfile}
+    depends_on:
+      mysql: {condition: service_healthy}
+      mail: {condition: service_started}
+    environment:
+      <<: *authentication
+      SERVER_PORT: 8081
+      DB_URL: jdbc:mysql://mysql:3306/medilink_auth_db
+      DB_USER: medilink_auth
+      DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:5173}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      SMTP_HOST: mail
+      SMTP_PORT: 1025
+      JWT_KEY_FILE: /var/lib/medilink/signing.pk8
+      JWT_GENERATE_KEY: "true"
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+    volumes: [jwt-data:/var/lib/medilink]
+  appointment-service:
+    <<: *service
+    build: {context: ./backend, dockerfile: appointment-service/Dockerfile}
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      notification-service: {condition: service_healthy}
+    environment:
+      <<: [*authentication, *rabbit]
+      SERVER_PORT: 8082
+      DB_URL: jdbc:mysql://mysql:3306/medilink_appointments_db
+      DB_USER: medilink_appointments
+      DB_PASSWORD: ${APPOINTMENT_DB_PASSWORD}
+      JITSI_BASE_URL: ${JITSI_BASE_URL:-}
+      JITSI_DOMAIN: ${JITSI_DOMAIN:-}
+      JITSI_APP_ID: ${JITSI_APP_ID:-}
+      JITSI_APP_SECRET: ${JITSI_APP_SECRET:-}
+  record-service:
+    <<: *service
+    build: {context: ./backend, dockerfile: record-service/Dockerfile}
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      soap-mock: {condition: service_healthy}
+    environment:
+      <<: [*authentication, *rabbit]
+      SERVER_PORT: 8083
+      DB_URL: jdbc:mysql://mysql:3306/medilink_records_db
+      DB_USER: medilink_records
+      DB_PASSWORD: ${RECORD_DB_PASSWORD}
+      RECORD_KEYS: ${RECORD_KEYS:?Exécutez le script init-env}
+      RECORD_ACTIVE_KEY: ${RECORD_ACTIVE_KEY:-local-v1}
+      APPOINTMENT_URL: http://appointment-service:8082
+      HOSPITAL_WSDL: http://soap-mock:8090/wsdl
+  notification-service:
+    <<: *service
+    build: {context: ./backend, dockerfile: notification-service/Dockerfile}
+    depends_on:
+      mysql: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    environment:
+      <<: [*authentication, *rabbit]
+      SERVER_PORT: 8084
+      DB_URL: jdbc:mysql://mysql:3306/medilink_notifications_db
+      DB_USER: medilink_notifications
+      DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD}
+  soap-mock:
+    image: python:3.13-alpine
+    restart: unless-stopped
+    networks: [medilink]
+    volumes:
+      - ./infrastructure/soap/mock.py:/app/mock.py:ro
+    command: ["python", "/app/mock.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/wsdl', timeout=2).close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 4
+  api-gateway:
+    <<: *service
+    networks: [medilink, edge]
+    build: {context: ./backend, dockerfile: api-gateway/Dockerfile}
+    depends_on:
+      auth-service: {condition: service_healthy}
+      appointment-service: {condition: service_healthy}
+      record-service: {condition: service_healthy}
+      notification-service: {condition: service_healthy}
+    environment:
+      <<: *authentication
+      SERVER_PORT: 8080
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:5173}
+      AUTH_URL: http://auth-service:8081
+      APPOINTMENT_URL: http://appointment-service:8082
+      RECORD_URL: http://record-service:8083
+      NOTIFICATION_URL: http://notification-service:8084
+      TRUSTED_PROXY_IP: 172.29.228.10
+    ports: ["127.0.0.1:8080:8080"]
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_CONTACT_EMAIL: ${VITE_CONTACT_EMAIL:-}
+        VITE_OPENAPI_PUBLIC: ${OPENAPI_PUBLIC:-true}
+    restart: unless-stopped
+    networks:
+      edge:
+        ipv4_address: 172.29.228.10
+    depends_on:
+      api-gateway: {condition: service_healthy}
+    ports: ["127.0.0.1:5173:80"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mysql-data:
+  rabbit-data:
+  jwt-data:
+networks:
+  medilink:
+    driver: bridge
+  edge:
+    ipam:
+      config:
+        - subnet: 172.29.228.0/24

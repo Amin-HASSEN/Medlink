@@ -1,0 +1,9 @@
+.git
+.env*
+**/target
+**/node_modules
+**/dist
+**/test-results
+**/*.pem
+**/*.key
+**/*.p12
